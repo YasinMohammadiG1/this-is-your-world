@@ -154,45 +154,63 @@ function startServer(inst, url) {
 
 function startPeer(inst) {
   const send = o => { try { inst.SendMessage("LifeOSRoom", "OnRoomPeers", JSON.stringify(o)); } catch (e) {} };
-  let peer = null, conns = [], hostConn = null, isHost = false, myId = "", my = null, others = {}, diag = "tap NEW PARTY or ENTER CODE";
+  let peer = null, conns = [], hostConn = null, isHost = false, myId = "", my = null, others = {}, order = [], code = "", wantHost = false, retryT = null, diag = "tap HOST or JOIN";
   const num = v => (typeof v === "number" && isFinite(v)) ? v : 0, clean = v => String(v || "").replace(/[^a-z0-9_.-]/gi, "").slice(0, 48);
   const lib = new Promise((res, rej) => { const sc = document.createElement("script"); sc.src = "https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"; sc.onload = res; sc.onerror = rej; document.head.appendChild(sc); }); lib.catch(() => {});
   window.lifeosRoomPresence = s => { try { my = JSON.parse(s); } catch (e) {} };
-  const nameOf = id => id.startsWith("lifeos-") ? "Host" : "Player " + id.slice(-3).toUpperCase();
+  const nameOf = id => { if (id.startsWith("lifeos-")) return "Player 1 (host)"; const k = order.indexOf(id); return "Player " + (k < 0 ? "?" : k + 2); };
   function list() {
     const now = Date.now();
     return Object.entries(others).filter(([id, o]) => id !== myId && o.g && now - o.t < 8000).map(([id, o]) => { const g = o.g;
-      return { id, n: nameOf(id), x: num(g.x), y: num(g.y), z: num(g.z), r: num(g.r), s: Math.min(20, Math.max(0, num(g.s))), c: Math.max(0, Math.min(5, num(g.c) | 0)), f: g.f ? 1 : 0, v: Math.max(0, Math.min(500, parseInt(g.v) || 0)), team: clean(g.t), inv: clean(g.i) }; });
+      return { id, n: nameOf(id), x: num(g.x), y: num(g.y), z: num(g.z), r: num(g.r), s: Math.min(20, Math.max(0, num(g.s))), c: Math.max(0, Math.min(5, num(g.c) | 0)), f: g.f ? 1 : 0, v: Math.max(0, Math.min(500, parseInt(g.v) || 0)), team: clean(g.t), inv: clean(g.i), a: Math.max(0, Math.min(3, num(g.a) | 0)), vy: Math.max(-80, Math.min(80, num(g.vy))), act: String(g.act || "").replace(/[^a-z]/gi, "").slice(0, 16) }; });
   }
-  function reset() { try { if (peer) peer.destroy(); } catch (e) {} peer = null; conns = []; hostConn = null; isHost = false; others = {}; myId = ""; }
+  function reset() { clearTimeout(retryT); try { if (peer) peer.destroy(); } catch (e) {} peer = null; conns = []; hostConn = null; isHost = false; others = {}; order = []; myId = ""; }
+  const retry = (why, ms) => { diag = why; clearTimeout(retryT); retryT = setTimeout(() => { if (code) start(); }, ms || 4000); };
   setInterval(() => {
     if (peer && my) {
-      if (isHost) { others[myId] = { g: my, t: Date.now() }; const all = Object.entries(others).map(([id, o]) => [id, o.g]); conns = conns.filter(c => c.open); conns.forEach(c => { try { c.send({ all }); } catch (e) {} }); }
+      if (isHost) {
+        others[myId] = { g: my, t: Date.now() };
+        const all = Object.entries(others).map(([id, o]) => [id, o.g]);
+        conns = conns.filter(c => !c._gone);
+        conns.forEach(c => { if (c.open) { try { c.send({ all, order }); } catch (e) {} } });
+        const n = conns.filter(c => c.open).length; if (code) diag = "party " + code + (n ? " - " + (n + 1) + " players" : " - waiting for friends");
+      }
       else if (hostConn && hostConn.open) { try { hostConn.send({ me: my }); } catch (e) {} }
     }
     const ok = peer && (isHost || (hostConn && hostConn.open));
     send({ st: ok ? "online" : "noroom", d: diag, n: Object.keys(others).length || 1, me: myId, p: ok ? list() : [] });
   }, 150);
-  window.lifeosJoinParty = async c => {
-    c = String(c || ""); const host = c.startsWith("h"); const code = c.replace(/[^0-9]/g, "").slice(0, 6);
-    reset(); if (!code) { diag = "left the party"; return; }
-    diag = "connecting to party " + code + "...";
-    try { await lib; } catch (e) { diag = "no internet for multiplayer"; return; }
-    if (host) {
+  async function start() {
+    reset(); diag = "connecting to party " + code + "...";
+    try { await lib; } catch (e) { retry("no internet for multiplayer - retrying...", 8000); return; }
+    if (wantHost) {
       isHost = true; peer = new Peer("lifeos-" + code); myId = "lifeos-" + code;
       peer.on("open", () => { diag = "party " + code + " - waiting for friends"; });
-      peer.on("connection", cn => { conns.push(cn); cn.on("data", d => { if (d && d.me) others[cn.peer] = { g: d.me, t: Date.now() }; }); cn.on("close", () => { delete others[cn.peer]; }); });
-      peer.on("error", e => { diag = e.type === "unavailable-id" ? "code " + code + " is taken - make a NEW PARTY" : "error: " + e.type; });
+      peer.on("connection", cn => {
+        conns.push(cn); if (!order.includes(cn.peer)) order.push(cn.peer);
+        cn.on("data", d => { if (d && d.me) others[cn.peer] = { g: d.me, t: Date.now() }; });
+        cn.on("close", () => { cn._gone = true; delete others[cn.peer]; });
+        cn.on("error", () => { cn._gone = true; delete others[cn.peer]; });
+      });
+      peer.on("disconnected", () => { try { peer.reconnect(); } catch (e) {} });
+      peer.on("error", e => { if (e.type === "unavailable-id") retry("code " + code + " still in use - retrying...", 5000); else if (e.type !== "peer-unavailable") retry("connection problem (" + e.type + ") - retrying...", 5000); });
     } else {
       peer = new Peer();
-      peer.on("open", id => { myId = id; hostConn = peer.connect("lifeos-" + code);
+      peer.on("open", id => { myId = id; hostConn = peer.connect("lifeos-" + code, { reliable: true });
         hostConn.on("open", () => { diag = "party " + code; });
-        hostConn.on("data", d => { if (d && d.all) { const now = Date.now(); others = {}; d.all.forEach(([id2, g]) => { others[id2] = { g, t: now }; }); } });
-        hostConn.on("close", () => { diag = "host left the party"; }); });
-      peer.on("error", e => { diag = e.type === "peer-unavailable" ? "no party with code " + code : "error: " + e.type; });
+        hostConn.on("data", d => { if (d && d.all) { const now = Date.now(); others = {}; d.all.forEach(([id2, g]) => { others[id2] = { g, t: now }; }); if (d.order) order = d.order; } });
+        hostConn.on("close", () => retry("host left - reconnecting...", 3000)); });
+      peer.on("disconnected", () => { try { peer.reconnect(); } catch (e) {} });
+      peer.on("error", e => retry(e.type === "peer-unavailable" ? "no game with code " + code + " yet - retrying..." : "connection problem (" + e.type + ") - retrying...", 4000));
     }
+  }
+  window.lifeosJoinParty = c => {
+    c = String(c || ""); wantHost = c.startsWith("h"); code = c.replace(/[^0-9]/g, "").slice(0, 6);
+    if (!code) { reset(); diag = "left the game"; return; }
+    start();
   };
 }
+
 </script>
 </body>
 </html>
