@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>THIS IS YOUR WORLD</title>
+<meta name="claude:search" content="THIS IS YOUR WORLD is a 3D open-world life game in the browser: fly with wings from your street into space and around the real Earth, visit real places and friends' cities, drive cars, play together with friends and turn real-life goals into missions and XP in seven life categories.">
+<style>
+html,body{margin:0;height:100%;background:#0b0f16;color:#fff;font:16px/1.4 system-ui,sans-serif;overflow:hidden}
+#c{position:fixed;inset:0;width:100%;height:100%;display:block;background:#0b0f16}
+#load{position:fixed;inset:0;display:grid;place-content:center;gap:14px;text-align:center}
+#load h1{margin:0;font-size:40px;letter-spacing:.02em}
+#bar{width:min(320px,70vw);height:10px;border-radius:5px;background:#ffffff22;overflow:hidden}
+#fill{height:100%;width:0;background:#4dccff;border-radius:5px;transition:width .2s}
+#msg{font-size:14px;opacity:.75}
+</style>
+</head>
+<body>
+<canvas id="c" tabindex="-1"></canvas>
+<div id="load"><h1>THIS IS YOUR WORLD</h1><div id="bar"><div id="fill"></div></div><div id="msg">Loading… (about 48 MB)</div></div>
+<script src="Build/Web.loader.js?v=1797775934"></script>
+<script>
+{
+  const fill = document.getElementById('fill'), msg = document.getElementById('msg'), load = document.getElementById('load');
+  const mobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
+  // The game's data and code ship as gzip bytes inside .wasm-named files (the host serves those as-is).
+  // They are streamed and unzipped in the browser – no base64, so it also fits in an iPhone/iPad's memory.
+  const realFetch = window.fetch.bind(window);
+  const got = {}; let started = Date.now();
+  const showDl = () => {
+    const mb = Object.values(got).reduce((a, b) => a + b, 0) / 1048576;
+    fill.style.width = Math.min(100, mb / 48 * 100).toFixed(0) + '%';
+    msg.textContent = 'Downloading… ' + mb.toFixed(1) + ' / 48 MB';
+  };
+  setInterval(() => { if (document.getElementById('load') && !Object.keys(got).length && Date.now() - started > 20000) msg.textContent = 'Still connecting… check your internet, or reload the page.'; }, 3000);
+  if (!('DecompressionStream' in window)) msg.textContent = 'This browser is too old for THIS IS YOUR WORLD – please update iOS / Safari.';
+  const get1 = async (path) => {
+    let r;
+    for (let i = 0; i < 3; i++) { try { r = await realFetch(path + '?v=1797775934'); if (r.ok) break; } catch (e) { if (i == 2) throw e; } await new Promise(z => setTimeout(z, 800)); }
+    if (!r || !r.ok) throw new Error('download failed: ' + path + ' (' + (r ? r.status : 'no answer') + ')');
+    return r.body.pipeThrough(new TransformStream({ transform(chunk, c) { got[path] = (got[path] || 0) + chunk.byteLength; showDl(); c.enqueue(chunk); } }));
+  };
+  // one gzip stream may be split into several files (host limit 32 MB per file): download in parallel, join in order, unzip
+  const unzip = async (...paths) => {
+    const parts = paths.map(p => get1(p));
+    const joined = new ReadableStream({ async start(c) {
+      for (const pp of parts) { const rd = (await pp).getReader(); for (;;) { const { done, value } = await rd.read(); if (done) break; c.enqueue(value); } }
+      c.close(); } });
+    return new Response(joined.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+  };
+  const DATA_PARTS = ['Build/Web.data.gz.wasm', 'Build/Web.data2.gz.wasm'];
+  const files = { 'Build/Web.data': () => unzip(...DATA_PARTS), 'Build/Web.wasm': () => unzip('Build/Web.code.gz.wasm') };
+  window.fetch = async (url, opts) => {
+    const u = typeof url === 'string' ? url : url.url;
+    for (const k in files) if (u.includes(k)) {
+      const buf = await files[k]();
+      return new Response(buf, { status: 200, headers: { 'Content-Type': k.endsWith('wasm') ? 'application/wasm' : 'application/octet-stream', 'Content-Length': String(buf.byteLength) } });
+    }
+    return realFetch(url, opts);
+  };
+  createUnityInstance(document.getElementById('c'), {
+    dataUrl: "Build/Web.data",
+    frameworkUrl: "Build/Web.framework.js?v=1797775934",
+    codeUrl: "Build/Web.wasm",
+    streamingAssetsUrl: "StreamingAssets",
+    companyName: "Yasin", productName: "THIS IS YOUR WORLD", productVersion: "0.2",
+    devicePixelRatio: mobile ? Math.min(window.devicePixelRatio, 1.5) : undefined
+  }, p => { if (p > 0.95) msg.textContent = 'Starting the game…'; })
+  .then(inst => { load.remove(); document.getElementById('c').focus(); startRoom(inst); })
+  .catch(e => { msg.textContent = 'Could not start: ' + e + ' — please reload the page.'; });
+}
+
+// ---- play together: everyone who has this page open right now (artifact "room") ----
+async function startRoom(inst) {
+  const noRoom = (why) => { try { inst.SendMessage("LifeOSRoom", "OnRoomPeers", JSON.stringify({ st: "noroom", d: why || "not available here", n: 0, p: [] })); } catch (e) {} };
+  const srv = new URLSearchParams(location.search).get("server") || window.LIFEOS_SERVER || "";
+  if (!window.claude || !window.claude.use) { if (srv) startServer(inst, srv); else startPeer(inst); return; }
+  let room = null, user = null, diag = "connecting";
+  noRoom("connecting...");
+  for (let k = 0; k < 6 && !room; k++) { try { room = await window.claude.use("room"); } catch (e) {} if (!room) await new Promise(r => setTimeout(r, 5000)); }
+  if (!room) { noRoom("this view can not join the play room (public link or not signed in?)"); return; }
+  try { user = await window.claude.use("user"); } catch (e) {}
+  const names = {};
+  let last = 0, pending = null;
+  let active = room, unsub = null;   // the lobby, or a named party room ("party-1234")
+  window.lifeosRoomPresence = s => { try { const o = JSON.parse(s); active.presence({ g: o }).catch(() => {}); } catch (e) {} };
+  const listen = r => { if (unsub) unsub(); active = r; unsub = r.onPeers(ch => { pending = ch.peers; }, () => {}); pending = r.peers(); };
+  window.lifeosJoinParty = async code => {
+    code = String(code || "").replace(/[^0-9]/g, "").slice(0, 6);
+    try { if (active !== room) { const old = active; listen(room); await old.leave(); } } catch (e) {}
+    if (!code) { diag = "lobby"; push(room.peers()); return; }
+    try { room.presence({ g: null }).catch(() => {}); const pr = await room.join("party-" + code); listen(pr); diag = "party " + code; push(pr.peers());
+      try { pr.onConnection(c => { if (active === pr) { diag = c ? "party " + code : "reconnecting to party " + code; push(pr.peers()); } }, () => {}); } catch (e) {} }
+    catch (e) { diag = "party join failed: " + (e && e.code); push(room.peers()); }
+  };
+  async function push(peers) {
+    const others = peers.filter(p => !p.sameTab && p.kind === "viewer" && p.presence && p.presence.g);
+    const ids = others.map(p => p.by).filter(Boolean);
+    if (user && ids.length) { try { const ps = await user.profiles(ids); for (const id of ids) if (ps && ps[id]) names[id] = ps[id].name || ""; } catch (e) {} }
+    const list = others.map(p => {
+      const g = p.presence.g || {}; const num = v => (typeof v === "number" && isFinite(v)) ? v : 0;
+      const nm = (p.by && names[p.by]) || (p.isMe ? "You (other tab)" : "Friend");
+      return { id: String(p.peer), n: String(nm).slice(0, 24), x: num(g.x), y: num(g.y), z: num(g.z), r: num(g.r), s: Math.min(20, Math.max(0, num(g.s))), c: Math.max(0, Math.min(5, num(g.c) | 0)), f: g.f ? 1 : 0, v: Math.max(0, Math.min(500, parseInt(g.v) || 0)), team: String(g.t || "").replace(/[^a-z0-9_.-]/gi, "").slice(0, 48), inv: String(g.i || "").replace(/[^a-z0-9_.-]/gi, "").slice(0, 48), a: Math.max(0, Math.min(3, num(g.a) | 0)), vy: Math.max(-80, Math.min(80, num(g.vy))), act: String(g.act || "").replace(/[^a-z]/gi, "").slice(0, 16) };
+    });
+    try { inst.SendMessage("LifeOSRoom", "OnRoomPeers", JSON.stringify({ st: active.connected() ? "online" : "offline", d: diag, n: peers.length, me: String((peers.find(p => p.sameTab) || {}).peer || ""), p: list })); } catch (e) {}
+  }
+  unsub = room.onPeers(ch => { pending = ch.peers; }, (e) => { diag = "error " + (e && e.code); noRoom("room error: " + (e && e.code)); });
+  room.onConnection(c => { if (active === room) diag = c ? "connected" : "reconnecting"; push(active.peers()); }, () => {});
+  setInterval(() => push(active.peers()), 2000);
+  setInterval(() => { if (pending) { const p = pending; pending = null; push(p); } }, 150);
+  push(room.peers());
+}
+
+// ---- outside Claude (own website): play over the internet with a party code (PeerJS, free P2P; the host relays positions)
+// ---- own server (lifeos-server, WebSocket): private parties by code, chat, reconnect ----
+function startServer(inst, url) {
+  const send = o => { try { inst.SendMessage("LifeOSRoom", "OnRoomPeers", JSON.stringify(o)); } catch (e) {} };
+  const num = v => (typeof v === "number" && isFinite(v)) ? v : 0, clean = v => String(v || "").replace(/[^a-z0-9_.-]/gi, "").slice(0, 48);
+  let ws = null, my = null, myId = "", code = "", create = false, players = [], diag = "tap NEW PARTY or ENTER CODE", tries = 0;
+  const name = (localStorage.getItem("lifeos_name") || "Player " + Math.floor(Math.random() * 900 + 100)); try { localStorage.setItem("lifeos_name", name); } catch (e) {}
+  // small chat box (only in server mode)
+  const box = document.createElement("div"); box.style.cssText = "position:fixed;left:8px;bottom:8px;width:min(320px,60vw);font:13px sans-serif;color:#fff;z-index:9;display:none";
+  box.innerHTML = '<div id="clog" style="max-height:120px;overflow:auto;background:rgba(0,0,0,.35);border-radius:8px;padding:4px 8px"></div><input id="cin" maxlength="200" placeholder="chat..." style="width:100%;margin-top:4px;border-radius:8px;border:0;padding:6px;box-sizing:border-box">';
+  document.body.appendChild(box); const log = box.querySelector("#clog"), cin = box.querySelector("#cin");
+  const say = t => { const d = document.createElement("div"); d.textContent = t; log.appendChild(d); log.scrollTop = 1e9; while (log.children.length > 40) log.firstChild.remove(); };
+  cin.addEventListener("keydown", e => { e.stopPropagation(); if (e.key === "Enter" && cin.value.trim() && ws && ws.readyState === 1) { ws.send(JSON.stringify({ t: "chat", m: cin.value })); cin.value = ""; } });
+  window.lifeosRoomPresence = s => { try { my = JSON.parse(s); } catch (e) {} };
+  function connect() {
+    if (!code) return; try { if (ws) ws.close(); } catch (e) {}
+    ws = new WebSocket(url); diag = "connecting to party " + code + "...";
+    ws.onopen = () => { tries = 0; ws.send(JSON.stringify({ t: "join", code, name, create })); };
+    ws.onmessage = ev => { let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
+      if (m.t === "joined") { myId = m.id; diag = "party " + code; box.style.display = "block"; create = true; }
+      else if (m.t === "all") players = m.players;
+      else if (m.t === "chat") say(m.from + ": " + m.m);
+      else if (m.t === "sys") say("* " + m.m);
+      else if (m.t === "err") { diag = m.m; code = ""; } };
+    ws.onclose = () => { players = []; if (code) { diag = "reconnecting..."; setTimeout(connect, Math.min(10000, 1000 * ++tries)); } };
+  }
+  setInterval(() => {
+    const ok = ws && ws.readyState === 1 && myId;
+    if (ok && my) ws.send(JSON.stringify({ t: "me", g: my }));
+    const p = ok ? players.filter(q => q[0] !== myId).map(([id, n, g]) => ({ id, n, x: num(g.x), y: num(g.y), z: num(g.z), r: num(g.r), s: Math.min(20, Math.max(0, num(g.s))), c: Math.max(0, Math.min(5, num(g.c) | 0)), f: g.f ? 1 : 0, v: Math.max(0, Math.min(500, parseInt(g.v) || 0)), team: clean(g.t), inv: clean(g.i) })) : [];
+    send({ st: ok ? "online" : "noroom", d: diag, n: players.length || 1, me: myId, p });
+  }, 150);
+  window.lifeosJoinParty = c => {
+    c = String(c || ""); create = c.startsWith("h"); const nc = c.replace(/[^0-9]/g, "").slice(0, 6);
+    if (ws && ws.readyState === 1) ws.send(JSON.stringify({ t: "leave" }));
+    code = nc; myId = ""; players = []; box.style.display = "none";
+    if (!code) { diag = "left the party"; try { ws && ws.close(); } catch (e) {} return; }
+    connect();
+  };
+}
+
+function startPeer(inst) {
+  const send = o => { try { inst.SendMessage("LifeOSRoom", "OnRoomPeers", JSON.stringify(o)); } catch (e) {} };
+  let peer = null, conns = [], hostConn = null, isHost = false, myId = "", my = null, others = {}, diag = "tap NEW PARTY or ENTER CODE";
+  const num = v => (typeof v === "number" && isFinite(v)) ? v : 0, clean = v => String(v || "").replace(/[^a-z0-9_.-]/gi, "").slice(0, 48);
+  const lib = new Promise((res, rej) => { const sc = document.createElement("script"); sc.src = "https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"; sc.onload = res; sc.onerror = rej; document.head.appendChild(sc); }); lib.catch(() => {});
+  window.lifeosRoomPresence = s => { try { my = JSON.parse(s); } catch (e) {} };
+  const nameOf = id => id.startsWith("lifeos-") ? "Host" : "Player " + id.slice(-3).toUpperCase();
+  function list() {
+    const now = Date.now();
+    return Object.entries(others).filter(([id, o]) => id !== myId && o.g && now - o.t < 8000).map(([id, o]) => { const g = o.g;
+      return { id, n: nameOf(id), x: num(g.x), y: num(g.y), z: num(g.z), r: num(g.r), s: Math.min(20, Math.max(0, num(g.s))), c: Math.max(0, Math.min(5, num(g.c) | 0)), f: g.f ? 1 : 0, v: Math.max(0, Math.min(500, parseInt(g.v) || 0)), team: clean(g.t), inv: clean(g.i) }; });
+  }
+  function reset() { try { if (peer) peer.destroy(); } catch (e) {} peer = null; conns = []; hostConn = null; isHost = false; others = {}; myId = ""; }
+  setInterval(() => {
+    if (peer && my) {
+      if (isHost) { others[myId] = { g: my, t: Date.now() }; const all = Object.entries(others).map(([id, o]) => [id, o.g]); conns = conns.filter(c => c.open); conns.forEach(c => { try { c.send({ all }); } catch (e) {} }); }
+      else if (hostConn && hostConn.open) { try { hostConn.send({ me: my }); } catch (e) {} }
+    }
+    const ok = peer && (isHost || (hostConn && hostConn.open));
+    send({ st: ok ? "online" : "noroom", d: diag, n: Object.keys(others).length || 1, me: myId, p: ok ? list() : [] });
+  }, 150);
+  window.lifeosJoinParty = async c => {
+    c = String(c || ""); const host = c.startsWith("h"); const code = c.replace(/[^0-9]/g, "").slice(0, 6);
+    reset(); if (!code) { diag = "left the party"; return; }
+    diag = "connecting to party " + code + "...";
+    try { await lib; } catch (e) { diag = "no internet for multiplayer"; return; }
+    if (host) {
+      isHost = true; peer = new Peer("lifeos-" + code); myId = "lifeos-" + code;
+      peer.on("open", () => { diag = "party " + code + " - waiting for friends"; });
+      peer.on("connection", cn => { conns.push(cn); cn.on("data", d => { if (d && d.me) others[cn.peer] = { g: d.me, t: Date.now() }; }); cn.on("close", () => { delete others[cn.peer]; }); });
+      peer.on("error", e => { diag = e.type === "unavailable-id" ? "code " + code + " is taken - make a NEW PARTY" : "error: " + e.type; });
+    } else {
+      peer = new Peer();
+      peer.on("open", id => { myId = id; hostConn = peer.connect("lifeos-" + code);
+        hostConn.on("open", () => { diag = "party " + code; });
+        hostConn.on("data", d => { if (d && d.all) { const now = Date.now(); others = {}; d.all.forEach(([id2, g]) => { others[id2] = { g, t: now }; }); } });
+        hostConn.on("close", () => { diag = "host left the party"; }); });
+      peer.on("error", e => { diag = e.type === "peer-unavailable" ? "no party with code " + code : "error: " + e.type; });
+    }
+  };
+}
+</script>
+</body>
+</html>
